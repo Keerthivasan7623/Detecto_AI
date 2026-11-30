@@ -749,15 +749,7 @@ def apply_theme_css(theme_mode: Optional[str] = None) -> None:
 
     /* Responsive Layout & Overflow Protection */
     html, body {
-        max-width: 100vw !important;
-        overflow-x: hidden !important;
-        position: relative !important;
-        box-sizing: border-box !important;
-    }
-    .stApp, [data-testid="stAppViewContainer"] {
-        max-width: 100vw !important;
-        overflow-x: hidden !important;
-        box-sizing: border-box !important;
+        box-sizing: border-box;
     }
     .main .block-container {
         max-width: 1480px !important;
@@ -862,17 +854,9 @@ def apply_theme_css(theme_mode: Optional[str] = None) -> None:
             max-width: 100% !important;
             flex: 1 1 100% !important;
         }
-        /* Collapse empty spacer columns on mobile */
-        div[data-testid="column"]:empty,
-        div[data-testid="column"]:not(:has(*)),
-        div[data-testid="column"]:has(> div[data-testid="stVerticalBlock"]:empty),
-        div[data-testid="column"]:not(:has(> div[data-testid="stVerticalBlock"] > *)) {
+        /* Collapse purely empty spacer columns on mobile */
+        div[data-testid="column"]:empty {
             display: none !important;
-            height: 0 !important;
-            min-height: 0 !important;
-            margin: 0 !important;
-            padding: 0 !important;
-            flex: 0 0 0 !important;
         }
         .sv-hud {
             padding: 0.85rem 1rem !important;
