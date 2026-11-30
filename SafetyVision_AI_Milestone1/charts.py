@@ -44,6 +44,7 @@ WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 def _style(fig: go.Figure, height: int = 330) -> go.Figure:
     """Applies Taste Skill clean light layout, typography, and axes formatting."""
     fig.update_layout(
+        autosize=True,
         template="plotly_white",
         height=height,
         margin=dict(l=16, r=16, t=32, b=16),

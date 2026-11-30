@@ -748,22 +748,284 @@ def apply_theme_css(theme_mode: Optional[str] = None) -> None:
     }
 
     /* Responsive Layout & Overflow Protection */
+    html, body {
+        max-width: 100vw !important;
+        overflow-x: hidden !important;
+        position: relative !important;
+        box-sizing: border-box !important;
+    }
+    .stApp, [data-testid="stAppViewContainer"] {
+        max-width: 100vw !important;
+        overflow-x: hidden !important;
+        box-sizing: border-box !important;
+    }
     .main .block-container {
-        max-width: 100% !important;
-        padding-top: 1.5rem !important;
-        padding-bottom: 2.5rem !important;
+        max-width: 1480px !important;
+        width: 100% !important;
+        padding-top: 1.25rem !important;
+        padding-bottom: 3.5rem !important;
+        padding-left: 2rem !important;
+        padding-right: 2rem !important;
+        box-sizing: border-box !important;
         overflow-x: hidden !important;
     }
     img, video, canvas, svg {
         max-width: 100% !important;
         height: auto !important;
+        border-radius: 8px !important;
     }
     div[data-testid="column"] {
         min-width: 0 !important;
+        box-sizing: border-box !important;
     }
     .stTable, div[data-testid="stDataFrame"] {
         max-width: 100% !important;
         overflow-x: auto !important;
+        -webkit-overflow-scrolling: touch !important;
+        display: block !important;
+    }
+    div[data-testid="stPlotlyChart"],
+    div[data-testid="stPlotlyChart"] .js-plotly-plot,
+    div[data-testid="stPlotlyChart"] .plot-container {
+        max-width: 100% !important;
+        width: 100% !important;
+        overflow: hidden !important;
+    }
+    button, [role="button"], input[type="submit"] {
+        touch-action: manipulation;
+    }
+
+    /* ===================================================
+       TABLET RESPONSIVENESS (769px to 1024px)
+       =================================================== */
+    @media (min-width: 769px) and (max-width: 1024px) {
+        .main .block-container {
+            padding-left: 1.25rem !important;
+            padding-right: 1.25rem !important;
+            padding-top: 1rem !important;
+            padding-bottom: 3rem !important;
+        }
+        div[data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+            gap: 0.75rem !important;
+        }
+        div[data-testid="stHorizontalBlock"] > div[data-testid="column"] {
+            min-width: calc(50% - 0.75rem) !important;
+            flex: 1 1 calc(50% - 0.75rem) !important;
+        }
+        .sv-hud {
+            padding: 1rem 1.25rem !important;
+            margin-bottom: 1rem !important;
+        }
+        .sv-hud-title {
+            font-size: 1.35rem !important;
+        }
+        .sv-hud-subtitle {
+            font-size: 0.82rem !important;
+        }
+        .sv-welcome-card {
+            padding: 1rem 1.25rem !important;
+        }
+        .sv-kpi-card {
+            padding: 0.95rem 1.1rem !important;
+            min-height: 125px !important;
+        }
+        .sv-kpi-val {
+            font-size: 1.75rem !important;
+        }
+        div[data-testid="stMetric"] {
+            padding: 0.8rem 1rem !important;
+        }
+        div[data-testid="stMetric"] [data-testid="stMetricValue"] {
+            font-size: 1.55rem !important;
+        }
+    }
+
+    /* ===================================================
+       MOBILE & SMARTPHONE RESPONSIVENESS (<= 768px)
+       =================================================== */
+    @media (max-width: 768px) {
+        .main .block-container {
+            padding-left: 0.85rem !important;
+            padding-right: 0.85rem !important;
+            padding-top: 0.75rem !important;
+            padding-bottom: 2.5rem !important;
+        }
+        div[data-testid="stHorizontalBlock"] {
+            flex-direction: column !important;
+            flex-wrap: wrap !important;
+            gap: 0.65rem !important;
+        }
+        div[data-testid="stHorizontalBlock"] > div[data-testid="column"] {
+            width: 100% !important;
+            min-width: 100% !important;
+            max-width: 100% !important;
+            flex: 1 1 100% !important;
+        }
+        /* Collapse empty spacer columns on mobile */
+        div[data-testid="column"]:empty,
+        div[data-testid="column"]:not(:has(*)),
+        div[data-testid="column"]:has(> div[data-testid="stVerticalBlock"]:empty),
+        div[data-testid="column"]:not(:has(> div[data-testid="stVerticalBlock"] > *)) {
+            display: none !important;
+            height: 0 !important;
+            min-height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            flex: 0 0 0 !important;
+        }
+        .sv-hud {
+            padding: 0.85rem 1rem !important;
+            margin-bottom: 0.85rem !important;
+            border-radius: 10px !important;
+        }
+        .sv-hud-title {
+            font-size: 1.2rem !important;
+            flex-wrap: wrap !important;
+            gap: 0.35rem !important;
+            line-height: 1.25 !important;
+            word-break: break-word !important;
+        }
+        .sv-hud-subtitle {
+            font-size: 0.78rem !important;
+            line-height: 1.35 !important;
+            margin-top: 0.25rem !important;
+        }
+        .sv-hud-pills {
+            margin-top: 0.5rem !important;
+            gap: 0.35rem !important;
+        }
+        .sv-hud .sv-pill {
+            font-size: 0.65rem !important;
+            padding: 0.15rem 0.45rem !important;
+        }
+        .sv-welcome-card {
+            padding: 0.85rem 1rem !important;
+            border-radius: 12px !important;
+            margin-bottom: 0.75rem !important;
+        }
+        .sv-welcome-greeting {
+            font-size: 1.15rem !important;
+            line-height: 1.25 !important;
+        }
+        .sv-welcome-meta {
+            margin-top: 0.4rem !important;
+            gap: 0.35rem !important;
+        }
+        .stButton > button {
+            min-height: 46px !important;
+            font-size: 0.85rem !important;
+            padding: 0.65rem 1rem !important;
+            border-radius: 10px !important;
+            width: 100% !important;
+            display: flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            text-align: center !important;
+            font-weight: 600 !important;
+            white-space: normal !important;
+            word-break: break-word !important;
+        }
+        .sv-kpi-card {
+            padding: 0.85rem 1rem !important;
+            min-height: 110px !important;
+            margin-bottom: 0.5rem !important;
+        }
+        .sv-kpi-val {
+            font-size: 1.65rem !important;
+            margin: 0.25rem 0 0.1rem 0 !important;
+        }
+        .sv-kpi-title {
+            font-size: 0.72rem !important;
+        }
+        .sv-kpi-sub {
+            font-size: 0.72rem !important;
+        }
+        .sv-kpi-icon {
+            width: 32px !important;
+            height: 32px !important;
+            font-size: 1rem !important;
+            border-radius: 8px !important;
+        }
+        div[data-testid="stMetric"] {
+            padding: 0.75rem 0.95rem !important;
+            margin-bottom: 0.5rem !important;
+        }
+        div[data-testid="stMetric"] [data-testid="stMetricValue"] {
+            font-size: 1.45rem !important;
+        }
+        div[data-testid="stMetric"] label {
+            font-size: 0.72rem !important;
+        }
+        [data-testid="stSidebar"] {
+            width: 85vw !important;
+            max-width: 360px !important;
+        }
+        [data-testid="stSidebar"] div[data-testid="stRadio"] div[role="radiogroup"] > label {
+            min-height: 44px !important;
+            padding: 0.65rem 0.85rem !important;
+            font-size: 0.85rem !important;
+        }
+        .sidebar-brand-card, .sidebar-user-card {
+            padding: 0.7rem 0.85rem !important;
+        }
+        input, textarea, select, [data-baseweb="input"] input, [data-baseweb="select"] input {
+            font-size: 16px !important; /* Prevents iOS Safari auto-zoom */
+            min-height: 42px !important;
+        }
+        .stTabs [data-baseweb="tab-list"] {
+            overflow-x: auto !important;
+            -webkit-overflow-scrolling: touch !important;
+            flex-wrap: nowrap !important;
+            white-space: nowrap !important;
+            max-width: 100% !important;
+            padding: 0.2rem !important;
+        }
+        .stTabs [data-baseweb="tab"] {
+            white-space: nowrap !important;
+            flex-shrink: 0 !important;
+            padding: 0.45rem 0.75rem !important;
+            font-size: 0.8rem !important;
+        }
+        div[data-testid="stPlotlyChart"] {
+            min-height: 260px !important;
+        }
+        [data-testid="stFileUploader"] section {
+            padding: 1.25rem 0.75rem !important;
+            min-height: 110px !important;
+        }
+    }
+
+    /* ===================================================
+       COMPACT SMARTPHONE RESPONSIVENESS (<= 430px)
+       =================================================== */
+    @media (max-width: 430px) {
+        .main .block-container {
+            padding-left: 0.65rem !important;
+            padding-right: 0.65rem !important;
+            padding-top: 0.5rem !important;
+            padding-bottom: 2rem !important;
+        }
+        .sv-hud {
+            padding: 0.75rem 0.85rem !important;
+        }
+        .sv-hud-title {
+            font-size: 1.1rem !important;
+        }
+        .sv-welcome-card {
+            padding: 0.75rem 0.85rem !important;
+        }
+        .sv-kpi-card {
+            padding: 0.75rem 0.85rem !important;
+            min-height: 105px !important;
+        }
+        .sv-kpi-val {
+            font-size: 1.5rem !important;
+        }
+        .sv-pill {
+            font-size: 0.62rem !important;
+            padding: 0.12rem 0.4rem !important;
+        }
     }
 
     /* Empty State */
@@ -847,6 +1109,7 @@ def apply_chart_theme(fig, theme_mode: Optional[str] = None):
     ct = get_chart_theme(theme_mode)
 
     fig.update_layout(
+        autosize=True,
         template="plotly_white",
         paper_bgcolor=ct["paper_bgcolor"],
         plot_bgcolor=ct["plot_bgcolor"],

@@ -29,20 +29,20 @@ def _render_card_markup(
 ) -> str:
     """Generates clean HTML string for a single KPI card with high-contrast typography and subtle elevation."""
     return f"""
-    <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-top:3.5px solid {accent_border_color}; border-radius:12px; padding:1.1rem 1.25rem; box-shadow:0 2px 8px rgba(15,23,42,0.04); min-height:135px; display:flex; flex-direction:column; justify-content:space-between; margin-bottom:0.75rem;">
+    <div class="sv-kpi-card" style="background:#FFFFFF; border:1px solid #E2E8F0; border-top:3.5px solid {accent_border_color}; border-radius:12px; padding:1.1rem 1.25rem; box-shadow:0 2px 8px rgba(15,23,42,0.04); min-height:135px; display:flex; flex-direction:column; justify-content:space-between; margin-bottom:0.75rem;">
         <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-            <div style="font-size:0.75rem; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:#64748B;">
+            <div class="sv-kpi-title" style="font-size:0.75rem; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:#64748B;">
                 {title}
             </div>
-            <div style="width:36px; height:36px; border-radius:10px; background:#F8FAFC; border:1px solid #E2E8F0; display:flex; align-items:center; justify-content:center; font-size:1.15rem; color:#0F172A;">
+            <div class="sv-kpi-icon" style="width:36px; height:36px; border-radius:10px; background:#F8FAFC; border:1px solid #E2E8F0; display:flex; align-items:center; justify-content:center; font-size:1.15rem; color:#0F172A;">
                 {icon}
             </div>
         </div>
-        <div style="font-size:2rem; font-weight:800; color:#0F172A; letter-spacing:-0.03em; margin:0.35rem 0 0.15rem 0; line-height:1.15;">
+        <div class="sv-kpi-val" style="font-size:2rem; font-weight:800; color:#0F172A; letter-spacing:-0.03em; margin:0.35rem 0 0.15rem 0; line-height:1.15;">
             {value_display}
         </div>
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.35rem; margin-top:0.25rem;">
-            <span style="font-size:0.75rem; color:#64748B; font-weight:500;">{subtext}</span>
+        <div class="sv-kpi-footer" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.35rem; margin-top:0.25rem;">
+            <span class="sv-kpi-sub" style="font-size:0.75rem; color:#64748B; font-weight:500;">{subtext}</span>
             <span class="sv-pill {pill_class}" style="font-size:0.68rem; padding:0.15rem 0.55rem;">{pill_text}</span>
         </div>
     </div>

@@ -222,11 +222,11 @@ def render_welcome_section(user_info: Optional[Dict[str, Any]] = None):
     shift_str = determine_shift()
 
     render_html(f"""
-    <div style="background:linear-gradient(135deg, #FFFFFF 0%, #F8FAFC 100%); border:1px solid #E2E8F0; border-radius:14px; padding:1.15rem 1.4rem; margin-bottom:1rem; box-shadow:0 1px 4px rgba(15,23,42,0.03);">
+    <div class="sv-welcome-card" style="background:linear-gradient(135deg, #FFFFFF 0%, #F8FAFC 100%); border:1px solid #E2E8F0; border-radius:14px; padding:1.15rem 1.4rem; margin-bottom:1rem; box-shadow:0 1px 4px rgba(15,23,42,0.03);">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
             <div>
                 <div style="display:flex; align-items:center; gap:0.6rem; margin-bottom:0.25rem;">
-                    <div style="font-size:1.3rem; font-weight:800; color:#0F172A; letter-spacing:-0.025em; margin:0;">
+                    <div class="sv-welcome-greeting" style="font-size:1.3rem; font-weight:800; color:#0F172A; letter-spacing:-0.025em; margin:0;">
                         Welcome back, {user_name} 👋
                     </div>
                     <span class="sv-pill {role_pill_cls}" style="font-size:0.65rem; padding:0.12rem 0.5rem;">
@@ -237,7 +237,7 @@ def render_welcome_section(user_info: Optional[Dict[str, Any]] = None):
                     Detecto AI &bull; Workplace Safety Vision &amp; Real-time PPE Compliance Platform
                 </div>
             </div>
-            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+            <div class="sv-welcome-meta" style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                 <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; padding:0.35rem 0.75rem; display:flex; align-items:center; gap:0.45rem; font-size:0.75rem; color:#0F172A; font-weight:600; box-shadow:0 1px 2px rgba(0,0,0,0.02);">
                     <span>📅 {formatted_date}</span>
                     <span style="color:#CBD5E1;">|</span>
@@ -382,7 +382,7 @@ def render_risk_matrix_5x5(sev: int = 3, lik: int = 2, score: int = 6, level: st
                 <tbody>{''.join(rows_html)}</tbody>
             </table>
         </div>
-        <div style="display:flex; gap:1.2rem; justify-content:flex-end; font-size:0.72rem; color:#64748B; margin-top:0.65rem;">
+        <div style="display:flex; gap:1.2rem; justify-content:flex-end; font-size:0.72rem; color:#64748B; margin-top:0.65rem; flex-wrap:wrap;">
             <span><span style="display:inline-block;width:10px;height:10px;background:#F0FDF4;border:1px solid #BBF7D0;border-radius:2px;margin-right:3px;"></span> Low (1-4)</span>
             <span><span style="display:inline-block;width:10px;height:10px;background:#FFFBEB;border:1px solid #FDE68A;border-radius:2px;margin-right:3px;"></span> Medium (5-9)</span>
             <span><span style="display:inline-block;width:10px;height:10px;background:#FEF2F2;border:1px solid #FECACA;border-radius:2px;margin-right:3px;"></span> High (10-14)</span>
@@ -479,7 +479,7 @@ def show_plot(fig, empty_msg="No activity logged for this time window.", key=Non
         st.info(empty_msg)
     else:
         fig = apply_chart_theme(fig, "Light Mode")
-        st.plotly_chart(fig, width="stretch", key=key, config={"displayModeBar": False})
+        st.plotly_chart(fig, width="stretch", key=key, config={"displayModeBar": False, "responsive": True})
 
 
 # ==========================================
