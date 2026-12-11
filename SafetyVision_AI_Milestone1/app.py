@@ -95,13 +95,30 @@ from reporting import (
     generate_investigation_pdf_report,
 )
 from components.kpi_cards import render_kpi_cards
+from components.live_camera import (
+    CUSTOM_RTSP_OPTION,
+    LAPTOP_BROWSER_CAM_OPTION,
+    LAPTOP_OPENCV_CAM_OPTION,
+    decode_base64_frame,
+    get_browser_camera_component,
+    open_local_webcam,
+    open_rtsp_or_url_stream,
+    resolve_camera_zone,
+)
 from safety_engine import (
     EXPLICIT_VIOLATION_CLASSES, PPE_COMPLIANT_CLASSES, VideoViolationTracker,
     analyze_image_frame, determine_shift,
     draw_enterprise_annotations, get_violation_severity,
     save_evidence_crop,
 )
-from video_utils import cleanup_old_files, make_browser_playable, resize_keep_aspect
+from video_utils import (
+    cleanup_old_files,
+    make_browser_playable,
+    normalize_video_for_opencv,
+    open_video_writer,
+    resize_keep_aspect,
+    sanitize_fps,
+)
 
 # ==========================================
 # ENTERPRISE RUNTIME CONFIGURATION
@@ -857,6 +874,288 @@ def analyze_one_image(name: str, frame_bgr: np.ndarray, conf: float, zone_id: Op
 # -------------------------------------------------------------
 # PAGE 1: LIVE SURVEILLANCE & PPE DETECTION CONTROL ROOM
 # -------------------------------------------------------------
+def _compact_html(raw_html: str) -> str:
+    """Flattens indented HTML blocks so placeholder.markdown() never parses them as code blocks."""
+    return " ".join(line.strip() for line in raw_html.splitlines() if line.strip())
+
+
+def _process_live_frame_and_update_ui(
+    frame_bgr: np.ndarray,
+    *,
+    conf_thresh: float,
+    zone_label: str,
+    camera_id_label: str,
+    zone_name: str,
+    zone_code: str,
+    show_hud_overlay: bool,
+    frame_rate_cap: int,
+    status_banner,
+    policy_placeholder,
+    ticker_placeholder,
+    t_fps,
+    t_lat,
+    t_objs,
+    t_viols,
+    ticker_items: List[Dict[str, Any]],
+    last_logged_map: Dict[str, float],
+    trigger_snapshot: bool = False,
+) -> Tuple[np.ndarray, float]:
+    """Runs YOLO PPE inference on a single live camera frame, updates UI slots, and throttles DB logging."""
+    t_start = time.perf_counter()
+    frame_resized = resize_keep_aspect(frame_bgr, 960)
+
+    _, dets = analyze_image_frame(
+        model,
+        frame_resized,
+        confidence_thresh=conf_thresh,
+        required_ppe_list=list(required_ppe_sidebar),
+    )
+    lat_ms = (time.perf_counter() - t_start) * 1000.0
+
+    annotated = draw_enterprise_annotations(
+        frame_resized,
+        dets,
+        zone_label=zone_label,
+        show_hud=show_hud_overlay,
+    )
+
+    viols = [d for d in dets if d.get("violation") and not d.get("is_person")]
+    workers = [d for d in dets if d.get("is_person")]
+    non_compliant_workers = [w for w in workers if w.get("violation")]
+    viol_count = len(viols) if viols else len(non_compliant_workers)
+
+    t_fps.metric("Processing FPS", f"{min(frame_rate_cap, int(1000.0 / max(lat_ms, 1.0)))} fps")
+    t_lat.metric("Latency", f"{lat_ms:.0f} ms")
+    t_objs.metric("Workers Tracked", f"{len(workers)} ({len(workers) - len(non_compliant_workers)} Compliant)")
+    t_viols.metric(
+        "Violations",
+        viol_count,
+        delta=f"{viol_count} Active" if viol_count > 0 else "All Compliant",
+        delta_color="inverse" if viol_count > 0 else "normal",
+    )
+
+    now_ts = time.monotonic()
+    if viol_count > 0:
+        for v in viols:
+            v_cls = str(v.get("class", "NO-HELMET")).upper()
+            if now_ts - last_logged_map.get(v_cls, 0.0) >= 5.0:
+                last_logged_map[v_cls] = now_ts
+                crop_box = v.get("worker_box") or [v.get("x1", 0), v.get("y1", 0), v.get("x2", 0), v.get("y2", 0)]
+                snap_ev = save_evidence_crop(frame_resized, crop_box, EVIDENCE_DIR, prefix=f"live_{v_cls.lower()}") or ""
+                try:
+                    create_safety_event(
+                        camera_id=camera_id_label,
+                        zone=zone_name,
+                        zone_id=zone_code,
+                        violation_type=v_cls,
+                        confidence=float(v.get("confidence", 0.85)),
+                        snapshot_path=snap_ev,
+                        bounding_box=str([int(v.get("x1", 0)), int(v.get("y1", 0)), int(v.get("x2", 0)), int(v.get("y2", 0))]),
+                        resolution_status="Open",
+                        status="Open",
+                    )
+                except Exception:
+                    pass
+
+        status_banner.markdown(
+            _compact_html(f"""
+            <div class="alert-banner">
+                <span>⚠️</span>
+                <span><b>HAZARD DETECTED:</b> {viol_count} PPE non-compliance event(s) in active frame!</span>
+            </div>
+            """),
+            unsafe_allow_html=True,
+        )
+
+        first_v_class = viols[0]["class"] if viols else "no_helmet"
+        pol = get_policy_for_violation(first_v_class)
+        policy_placeholder.markdown(
+            _compact_html(f"""
+            <div style="background:#FFFBEB;border:1px solid #FDE68A;border-left:4px solid #D97706;border-radius:8px;padding:0.6rem 0.8rem;margin:0.4rem 0;">
+                <div style="font-size:0.75rem;font-weight:700;color:#92400E;">⚖️ OSHA MANDATE: {pol['osha_standard']}</div>
+                <div style="font-size:0.72rem;color:#0F172A;margin:0.2rem 0;">{pol['osha_summary']}</div>
+                <div style="font-size:0.70rem;color:#475569;"><b>Company SOP:</b> {pol['internal_citation']}</div>
+            </div>
+            """),
+            unsafe_allow_html=True,
+        )
+
+        for v in viols:
+            ticker_items.insert(0, {
+                "Time": datetime.now().strftime("%H:%M:%S"),
+                "Category": v.get("label", v["class"].upper()),
+                "Confidence": f"{v['confidence']:.0%}",
+                "Severity": v.get("severity", "high").upper(),
+            })
+        del ticker_items[50:]
+    else:
+        status_banner.empty()
+        policy_placeholder.markdown(
+            _compact_html("""
+            <div style="background:#ECFDF5;border:1px solid #A7F3D0;border-left:4px solid #059669;border-radius:8px;padding:0.45rem 0.75rem;margin:0.4rem 0;">
+                <span style="font-size:0.75rem;color:#065F46;font-weight:600;">🟢 All Active Workers Compliant with Governing EHS Regulations</span>
+            </div>
+            """),
+            unsafe_allow_html=True,
+        )
+
+    if ticker_items:
+        ticker_placeholder.dataframe(pd.DataFrame(ticker_items[:10]), hide_index=True, width="stretch")
+
+    if trigger_snapshot:
+        snap_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        snap_path = EVIDENCE_DIR / f"cctv_snapshot_{snap_id}.jpg"
+        cv2.imwrite(str(snap_path), annotated)
+        st.toast(f"Evidence snapshot saved to {snap_path.name}!", icon="📸")
+
+    return annotated, lat_ms
+
+
+@st.fragment
+def _render_browser_laptop_cam_fragment(
+    stream_active: bool,
+    conf_thresh: float,
+    frame_rate_cap: int,
+    show_hud_overlay: bool,
+    camera_id_label: str,
+    zone_name: str,
+    zone_code: str,
+    analysis_fps: float,
+):
+    """Fragment hosting the browser WebRTC/getUserMedia laptop webcam stream without full-page flicker."""
+    col_view, col_feed = st.columns([2, 1])
+
+    with col_view:
+        st.subheader("Live Laptop Camera & AI Detection")
+        browser_cam = get_browser_camera_component()
+        cam_res = None
+        if browser_cam is not None:
+            cam_res = browser_cam(
+                key="sv_browser_cam_widget",
+                data={
+                    "enabled": bool(stream_active),
+                    "analysis_fps": float(analysis_fps),
+                    "seq": int(st.session_state.get("bcam_seq", 0)),
+                },
+                on_frame_b64_change=lambda: None,
+            )
+        else:
+            st.warning("Browser camera component unavailable in this Streamlit build. Use the Snapshot Fallback below.")
+
+        ai_frame_placeholder = st.empty()
+        status_banner = st.empty()
+
+        tm1, tm2, tm3, tm4 = st.columns(4)
+        t_fps = tm1.empty()
+        t_lat = tm2.empty()
+        t_objs = tm3.empty()
+        t_viols = tm4.empty()
+
+    with col_feed:
+        st.subheader("Live Incident Ticker")
+        ticker_placeholder = st.empty()
+        policy_placeholder = st.empty()
+        st.write("")
+        st.subheader("Manual Event Capture")
+        snap_clicked = st.button("📸 Capture Evidence Frame", key="bcam_capture_btn", width="stretch")
+
+    ticker_items = st.session_state.setdefault("bcam_ticker_items", [])
+    last_logged_map = st.session_state.setdefault("bcam_last_logged_map", {})
+
+    if stream_active:
+        frame_b64 = getattr(cam_res, "frame_b64", None) if cam_res is not None else None
+        frame_bgr = decode_base64_frame(frame_b64) if frame_b64 else None
+
+        if frame_bgr is not None:
+            annotated, _ = _process_live_frame_and_update_ui(
+                frame_bgr,
+                conf_thresh=conf_thresh,
+                zone_label=f"{zone_code} Laptop Live",
+                camera_id_label=camera_id_label,
+                zone_name=zone_name,
+                zone_code=zone_code,
+                show_hud_overlay=show_hud_overlay,
+                frame_rate_cap=frame_rate_cap,
+                status_banner=status_banner,
+                policy_placeholder=policy_placeholder,
+                ticker_placeholder=ticker_placeholder,
+                t_fps=t_fps,
+                t_lat=t_lat,
+                t_objs=t_objs,
+                t_viols=t_viols,
+                ticker_items=ticker_items,
+                last_logged_map=last_logged_map,
+                trigger_snapshot=snap_clicked,
+            )
+            st.session_state["bcam_last_annotated"] = annotated
+            st.session_state["bcam_seq"] = int(st.session_state.get("bcam_seq", 0)) + 1
+            ai_frame_placeholder.image(
+                cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+                caption="Detecto AI Live PPE Inspection Overlay",
+                width="stretch",
+            )
+        else:
+            last_ann = st.session_state.get("bcam_last_annotated")
+            if last_ann is not None:
+                if ticker_items:
+                    ticker_placeholder.dataframe(pd.DataFrame(ticker_items[:10]), hide_index=True, width="stretch")
+                if snap_clicked:
+                    snap_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    snap_path = EVIDENCE_DIR / f"cctv_snapshot_{snap_id}.jpg"
+                    cv2.imwrite(str(snap_path), last_ann)
+                    st.toast(f"Evidence snapshot saved to {snap_path.name}!", icon="📸")
+                ai_frame_placeholder.image(
+                    cv2.cvtColor(last_ann, cv2.COLOR_BGR2RGB),
+                    caption="Detecto AI Live PPE Inspection Overlay",
+                    width="stretch",
+                )
+            else:
+                ai_frame_placeholder.info(
+                    "📷 Browser webcam stream active above — allow camera permission if prompted. "
+                    "AI PPE bounding boxes will appear here automatically."
+                )
+    else:
+        st.session_state.pop("bcam_last_annotated", None)
+        ai_frame_placeholder.markdown(
+            _compact_html("""
+            <div class="empty-state" style="padding: 2.2rem 1rem;">
+                <div style="font-size:2.2rem;">💻</div>
+                <div style="font-size:1.05rem;font-weight:700;color:#0F172A;margin-top:0.35rem;">Laptop Camera Standby</div>
+                <div style="font-size:0.85rem;color:#475569;margin-top:0.2rem;">Toggle 'Enable Continuous Live Monitoring' above to activate your laptop's built-in camera.</div>
+            </div>
+            """),
+            unsafe_allow_html=True,
+        )
+
+    with st.expander("📸 Quick Single-Snapshot Camera Fallback (Use if live browser stream is blocked)", expanded=False):
+        snap_cam_file = st.camera_input("Capture frame directly from laptop webcam", key="laptop_snapshot_fallback")
+        if snap_cam_file is not None:
+            snap_bytes = np.frombuffer(snap_cam_file.getvalue(), np.uint8)
+            snap_bgr = cv2.imdecode(snap_bytes, cv2.IMREAD_COLOR)
+            if snap_bgr is not None:
+                ann_snap, _ = _process_live_frame_and_update_ui(
+                    snap_bgr,
+                    conf_thresh=conf_thresh,
+                    zone_label=f"{zone_code} Snapshot",
+                    camera_id_label=camera_id_label,
+                    zone_name=zone_name,
+                    zone_code=zone_code,
+                    show_hud_overlay=show_hud_overlay,
+                    frame_rate_cap=frame_rate_cap,
+                    status_banner=status_banner,
+                    policy_placeholder=policy_placeholder,
+                    ticker_placeholder=ticker_placeholder,
+                    t_fps=t_fps,
+                    t_lat=t_lat,
+                    t_objs=t_objs,
+                    t_viols=t_viols,
+                    ticker_items=ticker_items,
+                    last_logged_map=last_logged_map,
+                    trigger_snapshot=False,
+                )
+                st.image(cv2.cvtColor(ann_snap, cv2.COLOR_BGR2RGB), caption="Snapshot AI Analysis Result", width="stretch")
+
+
 def render_live_surveillance_page():
     enterprise_hud("Image & Video Analysis Control Room", "Unified computer vision suite: real-time AI camera vision stream, high-resolution photographic inspection, video processing, and automated infraction logging.")
     tab_cctv, tab_media = st.tabs(["🔴 Continuous CCTV Camera Stream", "📁 Media File Inspection (Images & Video)"])
@@ -865,196 +1164,207 @@ def render_live_surveillance_page():
 
         cams = list_camera_streams()
         zones = list_safety_zones()
-        zone_dict = {z["id"]: z for z in zones}
 
         ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([1.5, 1, 1, 1])
-        cam_names = [f"{c['name']} ({c['feed_type'].upper()})" for c in cams] + ["Custom RTSP / IP Feed", "Local Webcam (Device 0)"]
-        sel_cam_name = ctrl1.selectbox("Active Camera Feed", cam_names)
+        cam_names = (
+            [LAPTOP_BROWSER_CAM_OPTION, LAPTOP_OPENCV_CAM_OPTION]
+            + [f"{c['name']} ({c['feed_type'].upper()})" for c in cams]
+            + [CUSTOM_RTSP_OPTION]
+        )
+        sel_cam_name = ctrl1.selectbox("Active Camera Feed", cam_names, key="live_cam_source_select")
 
         conf_thresh = ctrl2.slider("Detection Confidence", 0.15, 0.90, 0.35, 0.05)
         frame_rate_cap = ctrl3.select_slider("Stream Refresh Rate (FPS)", options=[5, 10, 15, 20, 25, 30], value=15)
         show_hud_overlay = ctrl4.checkbox("Overlay Enterprise HUD", value=True)
 
+        # Source-specific settings
+        device_idx_choice = None
+        mirror_local_cam = True
+        custom_rtsp_url = ""
+        browser_analysis_fps = 2.0
+        selected_zone_id = None
+
+        if sel_cam_name in (LAPTOP_BROWSER_CAM_OPTION, LAPTOP_OPENCV_CAM_OPTION):
+            sub_c1, sub_c2, sub_c3 = st.columns([1.2, 1.2, 1])
+            zone_opts = {z["id"]: f"{z['code']} - {z['name']}" for z in zones}
+            if zone_opts:
+                selected_zone_id = sub_c1.selectbox(
+                    "Assign Monitoring Zone",
+                    list(zone_opts.keys()),
+                    format_func=lambda x: zone_opts[x],
+                    key="live_cam_zone_select",
+                )
+            if sel_cam_name == LAPTOP_BROWSER_CAM_OPTION:
+                browser_analysis_fps = sub_c2.select_slider(
+                    "AI Inspection Rate (Frames/Sec)",
+                    options=[1.0, 1.5, 2.0, 3.0, 4.0],
+                    value=2.0,
+                    help="Browser displays smooth 30 FPS webcam video while sending frames at this interval for YOLOv8 analysis.",
+                )
+                sub_c3.caption("Works locally and in Docker / Railway browsers.")
+            else:
+                idx_label = sub_c2.selectbox(
+                    "Laptop Camera Device",
+                    ["Auto-Detect (0–2)", "Device 0 (Default)", "Device 1", "Device 2"],
+                    key="local_cam_idx_select",
+                )
+                device_idx_choice = None if idx_label.startswith("Auto") else int(idx_label.split()[1])
+                mirror_local_cam = sub_c3.checkbox("Mirror Webcam View", value=True, key="local_cam_mirror")
+        elif sel_cam_name == CUSTOM_RTSP_OPTION:
+            custom_rtsp_url = st.text_input(
+                "RTSP / HTTP Camera Stream URL",
+                placeholder="rtsp://username:password@camera-ip:554/stream1",
+                key="custom_rtsp_url_input",
+            )
+
+        camera_id_label, zone_name, zone_code = resolve_camera_zone(
+            sel_cam_name, cams, zones, override_zone_id=selected_zone_id
+        )
+
         # Active stream parameters
         stream_active = st.toggle("🔴 Enable Continuous Live Monitoring", value=False)
 
-        col_view, col_feed = st.columns([2, 1])
+        if sel_cam_name == LAPTOP_BROWSER_CAM_OPTION:
+            _render_browser_laptop_cam_fragment(
+                stream_active=stream_active,
+                conf_thresh=conf_thresh,
+                frame_rate_cap=frame_rate_cap,
+                show_hud_overlay=show_hud_overlay,
+                camera_id_label=camera_id_label,
+                zone_name=zone_name,
+                zone_code=zone_code,
+                analysis_fps=browser_analysis_fps,
+            )
+        else:
+            col_view, col_feed = st.columns([2, 1])
 
-        with col_view:
-            st.subheader("Live CCTV Vision Feed")
-            stream_placeholder = st.empty()
-            status_banner = st.empty()
+            with col_view:
+                st.subheader("Live CCTV Vision Feed")
+                stream_placeholder = st.empty()
+                status_banner = st.empty()
 
-            # Telemetry columns below video
-            tm1, tm2, tm3, tm4 = st.columns(4)
-            t_fps = tm1.empty()
-            t_lat = tm2.empty()
-            t_objs = tm3.empty()
-            t_viols = tm4.empty()
+                # Telemetry columns below video
+                tm1, tm2, tm3, tm4 = st.columns(4)
+                t_fps = tm1.empty()
+                t_lat = tm2.empty()
+                t_objs = tm3.empty()
+                t_viols = tm4.empty()
 
-        with col_feed:
-            st.subheader("Live Incident Ticker")
-            ticker_placeholder = st.empty()
-            policy_placeholder = st.empty()
-            st.write("")
-            st.subheader("Manual Event Capture")
-            snap_col1, snap_col2 = st.columns(2)
-            if snap_col1.button("📸 Capture Evidence Frame", width="stretch"):
-                st.session_state["trigger_snapshot"] = True
+            with col_feed:
+                st.subheader("Live Incident Ticker")
+                ticker_placeholder = st.empty()
+                policy_placeholder = st.empty()
+                st.write("")
+                st.subheader("Manual Event Capture")
+                snap_col1, _ = st.columns(2)
+                if snap_col1.button("📸 Capture Evidence Frame", width="stretch"):
+                    st.session_state["trigger_snapshot"] = True
 
-        # Real-Time Processing Loop
-        if stream_active:
-            # Determine source
-            sample_files = list(SAMPLE_DIR.glob("*.jpg")) + list(SAMPLE_DIR.glob("*.jpeg")) if SAMPLE_DIR.exists() else []
+            # Real-Time Processing Loop (Local OpenCV Webcam / RTSP / Simulated CCTV)
+            if stream_active:
+                sample_files = list(SAMPLE_DIR.glob("*.jpg")) + list(SAMPLE_DIR.glob("*.jpeg")) if SAMPLE_DIR.exists() else []
 
-            cap = None
-            use_cv2_cap = False
-            if "Local Webcam" in sel_cam_name:
-                try:
-                    # Prefer DirectShow on Windows to avoid MSMF C++ thread release exceptions
-                    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-                    if not cap or not cap.isOpened():
-                        cap = cv2.VideoCapture(0)
-                    use_cv2_cap = bool(cap and cap.isOpened())
-                    if not use_cv2_cap:
-                        status_banner.warning("Local webcam could not be opened. Check device permissions or if another app is using camera 0.")
-                except Exception as e:
-                    use_cv2_cap = False
-                    status_banner.error(f"Error accessing camera device: {e}")
-            else:
+                cap = None
                 use_cv2_cap = False
+                if sel_cam_name == LAPTOP_OPENCV_CAM_OPTION:
+                    cap, _, cam_msg = open_local_webcam(device_index=device_idx_choice)
+                    use_cv2_cap = cap is not None
+                    if not use_cv2_cap:
+                        status_banner.warning(cam_msg)
+                elif sel_cam_name == CUSTOM_RTSP_OPTION:
+                    cap, rtsp_msg = open_rtsp_or_url_stream(custom_rtsp_url)
+                    use_cv2_cap = cap is not None
+                    if not use_cv2_cap:
+                        status_banner.warning(rtsp_msg)
 
-            frame_count = 0
-            ticker_items = []
-
-            try:
-                while stream_active:
-                    t_start = time.perf_counter()
-
-                    if use_cv2_cap:
-                        ok, frame = cap.read()
-                        if not ok:
-                            status_banner.warning("Webcam feed unavailable or busy.")
-                            break
-                    else:
-                        # Simulated continuous CCTV frame loop from real dataset test images
-                        if not sample_files:
-                            status_banner.info("Simulated test images not found in datasets folder.")
-                            break
-                        sim_idx = frame_count % len(sample_files)
-                        frame = cv2.imread(str(sample_files[sim_idx]))
-                        if frame is None:
-                            frame = np.zeros((480, 640, 3), dtype=np.uint8)
-
-                    frame = resize_keep_aspect(frame, 960)
-
-                    # Inference with Person-Centric Spatial PPE compliance
-                    annotated_raw, dets = analyze_image_frame(model, frame, confidence_thresh=conf_thresh, required_ppe_list=list(required_ppe_sidebar))
-                    lat_ms = (time.perf_counter() - t_start) * 1000.0
-
-                    # Enterprise draw
-                    annotated = draw_enterprise_annotations(
-                        frame, dets,
-                        zone_label=sel_cam_name.split("(")[0].strip(),
-                        show_hud=show_hud_overlay
+                if sel_cam_name in (LAPTOP_OPENCV_CAM_OPTION, CUSTOM_RTSP_OPTION) and not use_cv2_cap:
+                    stream_placeholder.markdown(
+                        _compact_html("""
+                        <div class="empty-state" style="padding: 3rem 1rem;">
+                            <div style="font-size:2.5rem;">📷</div>
+                            <div style="font-size:1.05rem;font-weight:700;color:#0F172A;margin-top:0.4rem;">Hardware Camera Not Connected</div>
+                            <div style="font-size:0.85rem;color:#475569;margin-top:0.25rem;">
+                                Switch Active Camera Feed to <b>💻 Laptop Built-in Camera (Browser Live)</b> to stream directly through your browser.
+                            </div>
+                        </div>
+                        """),
+                        unsafe_allow_html=True,
                     )
+                else:
+                    frame_count = 0
+                    consecutive_failures = 0
+                    ticker_items: List[Dict[str, Any]] = []
+                    last_logged_map: Dict[str, float] = {}
 
-                    # Count violations and workers
-                    viols = [d for d in dets if d.get("violation") and not d.get("is_person")]
-                    workers = [d for d in dets if d.get("is_person")]
-                    non_compliant_workers = [w for w in workers if w.get("violation")]
-                    objs_count = len(dets)
-                    viol_count = len(viols) if viols else len(non_compliant_workers)
+                    try:
+                        while stream_active:
+                            if use_cv2_cap and cap is not None:
+                                ok, frame = cap.read()
+                                if not ok or frame is None or frame.size == 0:
+                                    consecutive_failures += 1
+                                    if consecutive_failures >= 15:
+                                        status_banner.warning("Webcam feed unavailable or disconnected.")
+                                        break
+                                    time.sleep(0.05)
+                                    continue
+                                consecutive_failures = 0
+                                if sel_cam_name == LAPTOP_OPENCV_CAM_OPTION and mirror_local_cam:
+                                    frame = cv2.flip(frame, 1)
+                            else:
+                                if not sample_files:
+                                    status_banner.info("Simulated test images not found in datasets folder.")
+                                    break
+                                sim_idx = frame_count % len(sample_files)
+                                frame = cv2.imread(str(sample_files[sim_idx]))
+                                if frame is None:
+                                    frame = np.zeros((480, 640, 3), dtype=np.uint8)
 
-                    # Render stream frame
-                    stream_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), width="stretch")
+                            trigger_snap = bool(st.session_state.get("trigger_snapshot"))
+                            if trigger_snap:
+                                st.session_state["trigger_snapshot"] = False
 
-                    # Update live telemetry
-                    t_fps.metric("Processing FPS", f"{min(frame_rate_cap, int(1000.0 / max(lat_ms, 1.0)))} fps")
-                    t_lat.metric("Latency", f"{lat_ms:.0f} ms")
-                    t_objs.metric("Workers Tracked", f"{len(workers)} ({len(workers) - len(non_compliant_workers)} Compliant)")
-                    t_viols.metric("Violations", viol_count, delta=f"{viol_count} Active" if viol_count > 0 else "All Compliant", delta_color="inverse" if viol_count > 0 else "normal")
+                            annotated, lat_ms = _process_live_frame_and_update_ui(
+                                frame,
+                                conf_thresh=conf_thresh,
+                                zone_label=sel_cam_name.split("(")[0].strip(),
+                                camera_id_label=camera_id_label,
+                                zone_name=zone_name,
+                                zone_code=zone_code,
+                                show_hud_overlay=show_hud_overlay,
+                                frame_rate_cap=frame_rate_cap,
+                                status_banner=status_banner,
+                                policy_placeholder=policy_placeholder,
+                                ticker_placeholder=ticker_placeholder,
+                                t_fps=t_fps,
+                                t_lat=t_lat,
+                                t_objs=t_objs,
+                                t_viols=t_viols,
+                                ticker_items=ticker_items,
+                                last_logged_map=last_logged_map,
+                                trigger_snapshot=trigger_snap,
+                            )
 
-                    # If violation occurs, add to ticker and display alert
-                    if viol_count > 0:
-                        # Automated event logging into SQLite safety_events
-                        for v in viols:
+                            stream_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), width="stretch")
+
+                            frame_count += 1
+                            time.sleep(max(0.01, 1.0 / frame_rate_cap - (lat_ms / 1000.0)))
+                    finally:
+                        if cap is not None:
                             try:
-                                create_safety_event(
-                                    camera_id=sel_cam_name.split()[0],
-                                    zone=zone_name,
-                                    zone_id=zone_code,
-                                    violation_type=v.get("class", "NO-HELMET").upper(),
-                                    confidence=float(v.get("confidence", 0.85)),
-                                    snapshot_path="",
-                                    bounding_box=str([int(v.get("x1", 0)), int(v.get("y1", 0)), int(v.get("x2", 0)), int(v.get("y2", 0))]),
-                                    resolution_status="Open",
-                                    status="Open"
-                                )
+                                cap.release()
                             except Exception:
                                 pass
-                        status_banner.markdown(f"""
-                        <div class="alert-banner">
-                            <span>⚠️</span>
-                            <span><b>HAZARD DETECTED:</b> {viol_count} PPE non-compliance event(s) in active frame!</span>
-                        </div>
-                        """, unsafe_allow_html=True)
-
-                        first_v_class = viols[0]["class"] if viols else "no_helmet"
-                        pol = get_policy_for_violation(first_v_class)
-                        policy_placeholder.markdown(f"""
-                        <div style="background:#FFFBEB;border:1px solid #FDE68A;border-left:4px solid #D97706;border-radius:8px;padding:0.6rem 0.8rem;margin:0.4rem 0;">
-                            <div style="font-size:0.75rem;font-weight:700;color:#92400E;">⚖️ OSHA MANDATE: {pol['osha_standard']}</div>
-                            <div style="font-size:0.72rem;color:#0F172A;margin:0.2rem 0;">{pol['osha_summary']}</div>
-                            <div style="font-size:0.70rem;color:#475569;"><b>Company SOP:</b> {pol['internal_citation']}</div>
-                        </div>
-                        """, unsafe_allow_html=True)
-
-                        for v in viols:
-                            ticker_items.insert(0, {
-                                "Time": datetime.now().strftime("%H:%M:%S"),
-                                "Category": v.get("label", v["class"].upper()),
-                                "Confidence": f"{v['confidence']:.0%}",
-                                "Severity": v.get("severity", "high").upper()
-                            })
-                    else:
-                        status_banner.empty()
-                        policy_placeholder.markdown("""
-                        <div style="background:#ECFDF5;border:1px solid #A7F3D0;border-left:4px solid #059669;border-radius:8px;padding:0.45rem 0.75rem;margin:0.4rem 0;">
-                            <span style="font-size:0.75rem;color:#065F46;font-weight:600;">🟢 All Active Workers Compliant with Governing EHS Regulations</span>
-                        </div>
-                        """, unsafe_allow_html=True)
-
-                    if ticker_items:
-                        ticker_placeholder.dataframe(pd.DataFrame(ticker_items[:10]), hide_index=True, width="stretch")
-
-                    # Check manual snapshot button
-                    if st.session_state.get("trigger_snapshot"):
-                        st.session_state["trigger_snapshot"] = False
-                        snap_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        snap_path = EVIDENCE_DIR / f"cctv_snapshot_{snap_id}.jpg"
-                        cv2.imwrite(str(snap_path), annotated)
-                        st.toast(f"Evidence snapshot saved to {snap_path.name}!", icon="📸")
-
-                    frame_count += 1
-                    time.sleep(max(0.01, 1.0 / frame_rate_cap - (lat_ms / 1000.0)))
-
-            finally:
-                if use_cv2_cap and cap is not None:
-                    try:
-                        cap.release()
-                    except Exception:
-                        pass
-                    except:
-                        pass
-        else:
-            stream_placeholder.markdown("""
-            <div class="empty-state" style="padding: 4.5rem 1rem;">
-                <div style="font-size:3rem;">📹</div>
-                <div style="font-size:1.15rem;font-weight:700;color:#0F172A;margin-top:0.4rem;">CCTV Stream Standby</div>
-                <div style="font-size:0.88rem;color:#475569;margin-top:0.2rem;">Toggle 'Enable Continuous Live Monitoring' above to stream live computer vision inspection.</div>
-            </div>
-            """, unsafe_allow_html=True)
+            else:
+                stream_placeholder.markdown(
+                    _compact_html("""
+                    <div class="empty-state" style="padding: 4.5rem 1rem;">
+                        <div style="font-size:3rem;">📹</div>
+                        <div style="font-size:1.15rem;font-weight:700;color:#0F172A;margin-top:0.4rem;">CCTV Stream Standby</div>
+                        <div style="font-size:0.88rem;color:#475569;margin-top:0.2rem;">Toggle 'Enable Continuous Live Monitoring' above to stream live computer vision inspection.</div>
+                    </div>
+                    """),
+                    unsafe_allow_html=True,
+                )
 
 
         # ==========================================
@@ -1142,134 +1452,234 @@ def render_live_surveillance_page():
         # Tab 2: Video Analysis
         with tab_vid:
             st.caption("Temporal incident clustering groups repetitive frame detections into single actionable events.")
-            v_col1, v_col2, v_col3 = st.columns(3)
+            v_col1, v_col2, v_col3, v_col4 = st.columns(4)
             v_step = v_col1.slider("Frame Stride (Analyze every Nth frame)", 1, 20, 5)
             v_conf = v_col2.slider("Detection Gate", 0.15, 0.90, 0.35, 0.05, key="v_conf_gate")
             v_width = v_col3.select_slider("Downscale Resolution", [480, 640, 960, 1280], value=960)
 
-            vid_file = st.file_uploader("Upload Inspection Video Recording", type=["mp4", "avi", "mov"], help=f"Max {MAX_VIDEO_MB} MB")
+            zones_vid = list_safety_zones()
+            vid_zone_names = {z["id"]: f"{z['code']} - {z['name']}" for z in zones_vid}
+            sel_vid_zone_id = None
+            if vid_zone_names:
+                sel_vid_zone_id = v_col4.selectbox(
+                    "Assign Safety Zone",
+                    list(vid_zone_names.keys()),
+                    format_func=lambda x: vid_zone_names[x],
+                    key="vid_zone_select",
+                )
+
+            smooth_playback = st.checkbox(
+                "Preserve smooth playback FPS (carry AI bounding boxes between analyzed frames)",
+                value=True,
+                key="vid_smooth_fps",
+            )
+
+            vid_file = st.file_uploader(
+                "Upload Inspection Video Recording",
+                type=["mp4", "avi", "mov", "mkv", "webm"],
+                help=f"Max {MAX_VIDEO_MB} MB",
+            )
 
             if vid_file:
-                st.caption(f"Selected: `{vid_file.name}` ({vid_file.size / (1024*1024):.1f} MB)")
-                if st.button("🚀 Process Video Recording", type="primary", width="stretch"):
-                    with tempfile.NamedTemporaryFile(suffix=Path(vid_file.name).suffix.lower(), delete=False) as tmp:
+                size_mb = vid_file.size / (1024 * 1024)
+                st.caption(f"Selected: `{vid_file.name}` ({size_mb:.1f} MB)")
+                if size_mb > MAX_VIDEO_MB:
+                    st.warning(f"Video `{vid_file.name}` ({size_mb:.1f} MB) exceeds the {MAX_VIDEO_MB} MB limit.")
+                elif st.button("🚀 Process Video Recording", type="primary", width="stretch"):
+                    vid_zone_meta = get_safety_zone_by_id(sel_vid_zone_id) if sel_vid_zone_id else None
+                    vid_zone_code = vid_zone_meta["code"] if vid_zone_meta else "Z-GEN"
+                    vid_zone_name = vid_zone_meta["name"] if vid_zone_meta else "Video Inspection"
+                    active_vid_ppe = (
+                        vid_zone_meta["required_ppe_list"]
+                        if (vid_zone_meta and vid_zone_meta.get("required_ppe_list"))
+                        else list(required_ppe_sidebar)
+                    )
+
+                    suffix = Path(vid_file.name).suffix.lower() or ".mp4"
+                    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
                         tmp.write(vid_file.getvalue())
                         tmp_video_path = Path(tmp.name)
 
+                    normalized_tmp_path: Optional[Path] = None
                     cap = cv2.VideoCapture(str(tmp_video_path))
-                    if not cap.isOpened():
-                        st.error("OpenCV could not open the uploaded video codec.")
+                    peek_ok, peek_frame = cap.read() if (cap is not None and cap.isOpened()) else (False, None)
+
+                    if cap is None or not cap.isOpened() or not peek_ok or peek_frame is None:
+                        if cap is not None:
+                            cap.release()
+                            cap = None
+                        with st.spinner("Normalizing video codec with FFmpeg for OpenCV compatibility..."):
+                            normalized_tmp_path = normalize_video_for_opencv(tmp_video_path)
+                        if normalized_tmp_path is not None:
+                            cap = cv2.VideoCapture(str(normalized_tmp_path))
+                            peek_ok, peek_frame = cap.read() if (cap is not None and cap.isOpened()) else (False, None)
+
+                    if cap is None or not cap.isOpened() or not peek_ok or peek_frame is None:
+                        if cap is not None:
+                            cap.release()
                         tmp_video_path.unlink(missing_ok=True)
-                        st.stop()
+                        if normalized_tmp_path is not None:
+                            normalized_tmp_path.unlink(missing_ok=True)
+                        st.error("Could not decode the uploaded video file. Please upload a valid MP4, MOV, AVI, MKV, or WebM recording.")
+                    else:
+                        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                        fps = sanitize_fps(cap.get(cv2.CAP_PROP_FPS), default=25.0)
+                        total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+                        run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        raw_out_path = OUTPUT_DIR / f"{run_id}_{safe_stem(vid_file.name)}_raw.mp4"
+                        actual_out_path = raw_out_path
+                        upload_id = create_upload(vid_file.name, "video", user_id=uid, workplace=current_user.get("workplace", ""))
 
-                    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
-                    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    raw_out_path = OUTPUT_DIR / f"{run_id}_{safe_stem(vid_file.name)}_raw.mp4"
-                    upload_id = create_upload(vid_file.name, "video", user_id=uid, workplace=current_user.get("workplace", ""))
+                        tracker = VideoViolationTracker(temporal_window_seconds=2.0)
+                        shift = determine_shift()
+                        writer, seen_groups = None, set()
+                        frame_idx = analyzed_cnt = written_cnt = total_dets = saved_incidents = 0
+                        target_w = target_h = 0
+                        last_dets: List[Dict[str, Any]] = []
+                        class_tally: Dict[str, int] = {}
+                        timeline: Dict[int, int] = {}
+                        v_prog, v_stat = st.progress(0.0), st.empty()
+                        t0 = time.perf_counter()
+                        out_fps = min(fps, 30.0) if smooth_playback else max(fps / v_step, 1.0)
+                        proc_error: Optional[str] = None
 
-                    tracker = VideoViolationTracker(temporal_window_seconds=2.0)
-                    shift = determine_shift()
-                    writer, seen_groups = None, set()
-                    frame_idx = analyzed_cnt = total_dets = saved_incidents = 0
-                    class_tally, timeline = {}, {}
-                    v_prog, v_stat = st.progress(0.0), st.empty()
-                    t0 = time.perf_counter()
-                    out_fps = max(fps / v_step, 1.0)
-
-                    try:
-                        while True:
-                            ok, frame = cap.read()
-                            if not ok:
-                                break
-                            if frame_idx % v_step == 0:
-                                frame = resize_keep_aspect(frame, v_width)
+                        try:
+                            next_frame = peek_frame
+                            while next_frame is not None:
+                                frame = resize_keep_aspect(next_frame, v_width)
                                 ts = round(frame_idx / fps, 2)
-                                annotated_raw, dets = analyze_image_frame(model, frame, v_conf, required_ppe_list=list(required_ppe_sidebar))
 
-                                annotated = draw_enterprise_annotations(frame, dets, zone_label="Video Inspection", show_hud=True)
+                                if frame_idx % v_step == 0:
+                                    _, dets = analyze_image_frame(
+                                        model,
+                                        frame,
+                                        v_conf,
+                                        required_ppe_list=active_vid_ppe,
+                                    )
+                                    last_dets = dets
+                                    analyzed_cnt += 1
 
-                                if writer is None:
-                                    h_v, w_v = annotated.shape[:2]
-                                    writer = cv2.VideoWriter(str(raw_out_path), cv2.VideoWriter_fourcc(*"mp4v"), out_fps, (w_v, h_v))
-                                writer.write(annotated)
-                                analyzed_cnt += 1
+                                    items = []
+                                    for det in dets:
+                                        det["timestamp_seconds"] = ts
+                                        total_dets += 1
+                                        class_tally[det["class"]] = class_tally.get(det["class"], 0) + 1
+                                        is_person = det.get("is_person", False)
+                                        is_worker_viol = det.get("is_worker_violation", False)
+                                        raw_viol = bool(det.get("violation"))
+                                        if is_person:
+                                            is_viol = not det.get("is_compliant", True)
+                                            det["violation"] = is_viol
+                                        else:
+                                            is_viol = raw_viol and (det["class"] in monitored or is_worker_viol)
+                                            det["violation"] = is_viol
 
-                                items = []
-                                for det in dets:
-                                    det["timestamp_seconds"] = ts
-                                    total_dets += 1
-                                    class_tally[det["class"]] = class_tally.get(det["class"], 0) + 1
-                                    is_person = det.get("is_person", False)
-                                    if is_person:
-                                        is_viol = not det.get("is_compliant", True)
-                                        det["violation"] = is_viol
-                                    else:
-                                        is_viol = bool(det.get("violation")) and (det["class"] in monitored or is_worker_viol)
-                                        det["violation"] = is_viol
-                                    vio = None
-                                    if is_viol and not is_person:
-                                        sec = int(ts)
-                                        timeline[sec] = timeline.get(sec, 0) + 1
-                                        group = tracker.process_detection(det, ts, frame, EVIDENCE_DIR)
-                                        if group is None or group not in seen_groups:
-                                            if group is not None:
-                                                seen_groups.add(group)
-                                            crop_box = det.get("worker_box") or [det["x1"], det["y1"], det["x2"], det["y2"]]
-                                            ev = save_evidence_crop(frame, crop_box, EVIDENCE_DIR, prefix=f"vid_{det['class']}")
-                                            vio = {
-                                                "violation_type": det["class"],
-                                                "severity": det.get("severity") or "high",
-                                                "evidence_path": ev,
-                                                "event_group_id": group
-                                            }
-                                    items.append({"det": det, "violation": vio})
-                                saved_incidents += save_frame_batch(upload_id, items, shift)
+                                        vio = None
+                                        if is_viol and not is_person:
+                                            sec = int(ts)
+                                            timeline[sec] = timeline.get(sec, 0) + 1
+                                            group = tracker.process_detection(det, ts, frame, EVIDENCE_DIR)
+                                            if group is None or group not in seen_groups:
+                                                if group is not None:
+                                                    seen_groups.add(group)
+                                                crop_box = det.get("worker_box") or [det["x1"], det["y1"], det["x2"], det["y2"]]
+                                                ev = save_evidence_crop(frame, crop_box, EVIDENCE_DIR, prefix=f"vid_{det['class']}")
+                                                severity = det.get("severity") or "high"
+                                                priority = "P1-Critical" if severity == "high" else ("P2-High" if severity == "medium" else "P3-Medium")
+                                                vio = {
+                                                    "violation_type": det["class"],
+                                                    "severity": severity,
+                                                    "evidence_path": ev,
+                                                    "event_group_id": group,
+                                                    "zone_id": sel_vid_zone_id,
+                                                    "priority": priority,
+                                                    "root_cause": det.get("rule") or "Worker unequipped with mandatory PPE",
+                                                }
+                                        items.append({"det": det, "violation": vio})
+                                    saved_incidents += save_frame_batch(upload_id, items, shift)
 
-                            frame_idx += 1
-                            if total_frames and frame_idx % 15 == 0:
-                                pct = min(frame_idx / total_frames, 1.0)
-                                v_prog.progress(pct)
-                                v_stat.text(f"Processed frame {frame_idx}/{total_frames} ({pct:.0%}) | {saved_incidents} Incident(s) logged")
-                    finally:
-                        if 'cap' in locals() and cap is not None:
-                            try:
-                                cap.release()
-                            except Exception:
-                                pass
-                            except:
-                                pass
-                        if 'writer' in locals() and writer is not None:
-                            try:
-                                writer.release()
-                            except Exception:
-                                pass
-                            except:
-                                pass
-                        tmp_video_path.unlink(missing_ok=True)
-                        v_prog.empty()
-                        v_stat.empty()
+                                if frame_idx % v_step == 0 or smooth_playback:
+                                    annotated = draw_enterprise_annotations(
+                                        frame,
+                                        last_dets,
+                                        zone_label=f"{vid_zone_code} {vid_zone_name}",
+                                        show_hud=True,
+                                    )
+                                    if writer is None:
+                                        target_h, target_w = annotated.shape[:2]
+                                        writer, actual_out_path = open_video_writer(
+                                            raw_out_path, out_fps, target_w, target_h
+                                        )
+                                        if writer is None or not writer.isOpened():
+                                            raise RuntimeError(
+                                                "Unable to initialize video encoder (tried OpenCV codecs and FFmpeg pipe)."
+                                            )
+                                    elif (annotated.shape[1], annotated.shape[0]) != (target_w, target_h):
+                                        annotated = cv2.resize(annotated, (target_w, target_h), interpolation=cv2.INTER_AREA)
 
-                    if analyzed_cnt > 0 and raw_out_path.exists():
-                        with st.spinner("Re-encoding video stream to browser-standard H.264..."):
-                            final_v_path = make_browser_playable(raw_out_path)
-                        update_upload(upload_id, "completed", str(final_v_path))
-                        st.session_state["vid_inspection_result"] = {
-                            "path": str(final_v_path),
-                            "name": vid_file.name,
-                            "frames": frame_idx,
-                            "analyzed": analyzed_cnt,
-                            "detections": total_dets,
-                            "incidents": saved_incidents,
-                            "seconds": time.perf_counter() - t0,
-                            "timeline": [{"second": s_, "violations": c} for s_, c in sorted(timeline.items())],
-                            "classes": class_tally
-                        }
-                        st.success("Video processing complete!")
+                                    writer.write(annotated)
+                                    written_cnt += 1
+
+                                frame_idx += 1
+                                if total_frames and frame_idx % 10 == 0:
+                                    pct = min(frame_idx / total_frames, 1.0)
+                                    v_prog.progress(pct)
+                                    v_stat.text(
+                                        f"Processed frame {frame_idx}/{total_frames} ({pct:.0%}) | {saved_incidents} Incident(s) logged"
+                                    )
+
+                                ok_next, next_frame = cap.read()
+                                if not ok_next:
+                                    next_frame = None
+                        except Exception as exc:
+                            proc_error = str(exc)
+                        finally:
+                            if cap is not None:
+                                try:
+                                    cap.release()
+                                except Exception:
+                                    pass
+                            if writer is not None:
+                                try:
+                                    writer.release()
+                                except Exception:
+                                    pass
+                            tmp_video_path.unlink(missing_ok=True)
+                            if normalized_tmp_path is not None:
+                                normalized_tmp_path.unlink(missing_ok=True)
+                            v_prog.empty()
+                            v_stat.empty()
+
+                        if proc_error:
+                            update_upload(upload_id, "failed", "")
+                            st.error(f"Video analysis failed: {proc_error}")
+                        elif written_cnt > 0 and actual_out_path.exists() and actual_out_path.stat().st_size > 0:
+                            with st.spinner("Re-encoding annotated video stream to browser-standard H.264..."):
+                                final_v_path = make_browser_playable(actual_out_path)
+                            if final_v_path.exists() and final_v_path.stat().st_size > 0:
+                                update_upload(upload_id, "completed", str(final_v_path))
+                                st.session_state["vid_inspection_result"] = {
+                                    "path": str(final_v_path),
+                                    "name": vid_file.name,
+                                    "frames": frame_idx,
+                                    "analyzed": analyzed_cnt,
+                                    "detections": total_dets,
+                                    "incidents": saved_incidents,
+                                    "seconds": time.perf_counter() - t0,
+                                    "timeline": [{"second": s_, "violations": c} for s_, c in sorted(timeline.items())],
+                                    "classes": class_tally,
+                                }
+                                st.success(f"Video processing complete! ({analyzed_cnt} analyzed frames → {written_cnt} annotated video frames)")
+                            else:
+                                update_upload(upload_id, "failed", "")
+                                st.error("Annotated video file could not be finalized on disk.")
+                        else:
+                            update_upload(upload_id, "failed", "")
+                            st.error("No video frames could be written to the annotated output file.")
 
             # Render Video Results
             vr = st.session_state.get("vid_inspection_result")
-            if vr and Path(vr["path"]).exists():
+            if vr and Path(vr["path"]).exists() and Path(vr["path"]).stat().st_size > 0:
                 st.divider()
                 st.subheader(f"Video Inspection Report: {vr['name']}")
                 vm1, vm2, vm3, vm4 = st.columns(4)
