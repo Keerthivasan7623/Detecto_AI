@@ -42,8 +42,8 @@ def normalize_video_for_opencv(src: Path) -> Optional[Path]:
         return None
     dst = src.with_name(src.stem + "_normalized.mp4")
     cmd = [
-        ffmpeg, "-y", "-i", str(src),
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
+        ffmpeg, "-y", "-threads", "1", "-i", str(src),
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-threads", "1",
         "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-an", str(dst),
     ]
@@ -87,6 +87,7 @@ class FfmpegRawVideoWriter:
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "23",
+            "-threads", "1",
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
             "-an",
@@ -141,7 +142,8 @@ def open_video_writer(
     output_path: Path, fps: float, width: int, height: int
 ) -> Tuple[Optional[object], Path]:
     """
-    Opens a video writer with multi-codec OpenCV fallback and ffmpeg raw pipe backup.
+    Opens a video writer preferring single-pass FFmpeg H.264 (low RAM, browser-ready)
+    with multi-codec OpenCV fallback when FFmpeg is unavailable.
     Always ensures even dimensions and valid parent directories.
     Returns (writer_or_none, actual_output_path).
     """
@@ -151,9 +153,12 @@ def open_video_writer(
     h_even = max(2, int(height) - (int(height) % 2))
     safe_fps = max(1.0, min(60.0, sanitize_fps(fps, 15.0)))
 
-    # If ffmpeg is present, writing directly via FfmpegRawVideoWriter produces
-    # browser-native H.264 in a single pass with zero codec surprises.
-    # Otherwise (or if it fails to spawn), try OpenCV codecs cleanly.
+    # Prefer single-pass FFmpeg H.264 pipe first: skips redundant mp4v + libx264 double encoding
+    h264_target = output_path.with_name(output_path.stem + "_h264.mp4") if not output_path.stem.endswith("_h264") else output_path
+    ff_writer = FfmpegRawVideoWriter(h264_target, safe_fps, w_even, h_even)
+    if ff_writer.isOpened():
+        return ff_writer, h264_target
+
     candidates = [
         (output_path, "mp4v"),
         (output_path, "avc1"),
@@ -175,10 +180,6 @@ def open_video_writer(
         except Exception:
             pass
 
-    ff_writer = FfmpegRawVideoWriter(output_path, safe_fps, w_even, h_even)
-    if ff_writer.isOpened():
-        return ff_writer, output_path
-
     return None, output_path
 
 
@@ -195,8 +196,8 @@ def make_browser_playable(src: Path) -> Path:
         return src
     dst = src.with_name(src.stem + "_h264.mp4")
     cmd = [
-        ffmpeg, "-y", "-i", str(src),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        ffmpeg, "-y", "-threads", "1", "-i", str(src),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "1",
         "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-movflags", "+faststart", "-an", str(dst),
     ]

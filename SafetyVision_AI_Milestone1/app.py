@@ -1,3 +1,4 @@
+import gc
 import os
 import json
 import re
@@ -147,6 +148,15 @@ st.set_page_config(
 @st.cache_resource
 def bootstrap():
     """Server initialization hook."""
+    if not torch.cuda.is_available():
+        try:
+            torch.set_num_threads(1)
+        except Exception:
+            pass
+    try:
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
     initialize_database()
     for d in (OUTPUT_DIR, EVIDENCE_DIR):
         cleanup_old_files(d, days=30)
@@ -1455,7 +1465,7 @@ def render_live_surveillance_page():
             v_col1, v_col2, v_col3, v_col4 = st.columns(4)
             v_step = v_col1.slider("Frame Stride (Analyze every Nth frame)", 1, 20, 5)
             v_conf = v_col2.slider("Detection Gate", 0.15, 0.90, 0.35, 0.05, key="v_conf_gate")
-            v_width = v_col3.select_slider("Downscale Resolution", [480, 640, 960, 1280], value=960)
+            v_width = v_col3.select_slider("Downscale Resolution", [480, 640, 960, 1280], value=640)
 
             zones_vid = list_safety_zones()
             vid_zone_names = {z["id"]: f"{z['code']} - {z['name']}" for z in zones_vid}
@@ -1497,7 +1507,12 @@ def render_live_surveillance_page():
 
                     suffix = Path(vid_file.name).suffix.lower() or ".mp4"
                     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                        tmp.write(vid_file.getvalue())
+                        vid_file.seek(0)
+                        while True:
+                            chunk = vid_file.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            tmp.write(chunk)
                         tmp_video_path = Path(tmp.name)
 
                     normalized_tmp_path: Optional[Path] = None
@@ -1555,6 +1570,7 @@ def render_live_surveillance_page():
                                         frame,
                                         v_conf,
                                         required_ppe_list=active_vid_ppe,
+                                        draw=False,
                                     )
                                     last_dets = dets
                                     analyzed_cnt += 1
@@ -1619,14 +1635,24 @@ def render_live_surveillance_page():
 
                                     writer.write(annotated)
                                     written_cnt += 1
+                                    del annotated
 
                                 frame_idx += 1
-                                if total_frames and frame_idx % 10 == 0:
-                                    pct = min(frame_idx / total_frames, 1.0)
-                                    v_prog.progress(pct)
-                                    v_stat.text(
-                                        f"Processed frame {frame_idx}/{total_frames} ({pct:.0%}) | {saved_incidents} Incident(s) logged"
-                                    )
+                                if frame_idx % v_step == 0 or (total_frames and frame_idx % 10 == 0):
+                                    if total_frames > 0:
+                                        pct = min(frame_idx / total_frames, 1.0)
+                                        v_prog.progress(pct)
+                                        v_stat.text(
+                                            f"Processed frame {frame_idx}/{total_frames} ({pct:.0%}) | {saved_incidents} Incident(s) logged"
+                                        )
+                                    else:
+                                        v_stat.text(
+                                            f"Processed frame {frame_idx} ({analyzed_cnt} analyzed) | {saved_incidents} Incident(s) logged"
+                                        )
+
+                                del frame
+                                if analyzed_cnt > 0 and analyzed_cnt % 25 == 0 and frame_idx % v_step == 0:
+                                    gc.collect()
 
                                 ok_next, next_frame = cap.read()
                                 if not ok_next:
@@ -1692,7 +1718,7 @@ def render_live_surveillance_page():
                 with v_left:
                     st.video(vr["path"])
                     with open(vr["path"], "rb") as f_v:
-                        st.download_button("📥 Download Annotated Video", f_v.read(), Path(vr["path"]).name, "video/mp4", width="stretch")
+                        st.download_button("📥 Download Annotated Video", f_v, Path(vr["path"]).name, "video/mp4", width="stretch")
                 with v_right:
                     st.subheader("Violation Frequency Timeline (Seconds)")
                     show_plot(charts.video_timeline(vr["timeline"]), key="vid_tl")

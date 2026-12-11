@@ -423,17 +423,26 @@ def analyze_image_frame(
     model,
     frame_bgr: np.ndarray,
     confidence_thresh: float = 0.35,
-    required_ppe_list: Optional[List[str]] = None
+    required_ppe_list: Optional[List[str]] = None,
+    draw: bool = True,
 ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
     """
     Performs YOLO inference on a single image frame and evaluates
     person-centric spatial PPE compliance.
-    Returns annotated BGR frame and complete list of detection/violation dictionaries.
+    Returns annotated BGR frame (or original frame when draw=False) and detection dictionaries.
     """
     if required_ppe_list is None:
         required_ppe_list = ["helmet", "vest"]
 
-    results = model.predict(source=frame_bgr, conf=confidence_thresh, verbose=False)[0]
+    try:
+        import torch
+        ctx = torch.inference_mode()
+    except Exception:
+        from contextlib import nullcontext
+        ctx = nullcontext()
+
+    with ctx:
+        results = model.predict(source=frame_bgr, conf=confidence_thresh, verbose=False)[0]
 
     raw_detections = []
     if results.boxes is not None:
@@ -465,7 +474,7 @@ def analyze_image_frame(
         min_person_height=30.0
     )
 
-    annotated_frame = draw_enterprise_annotations(frame_bgr, detections)
+    annotated_frame = draw_enterprise_annotations(frame_bgr, detections) if draw else frame_bgr
     return annotated_frame, detections
 
 
